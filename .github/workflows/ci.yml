@@ -1,0 +1,106 @@
+# Pipeline CI générique, identique dans le dépôt front (React) et le dépôt back (NestJS)
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# Si on pousse deux fois de suite sur la même branche, on annule le run précédent
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Droits minimum par défaut, chaque job ajoute seulement ce dont il a besoin
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: "22"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Job 1 : détecte le type de projet à partir du package.json
+  # ---------------------------------------------------------------------------
+  detect:
+    name: Détection du projet
+    runs-on: ubuntu-latest
+    outputs:
+      type: ${{ steps.detect.outputs.type }}
+      name: ${{ steps.detect.outputs.name }}
+    steps:
+      - name: Récupération du code
+        uses: actions/checkout@v4
+
+      - name: Lecture du package.json
+        id: detect
+        run: |
+          TYPE=$(node -p "
+            const p = require('./package.json');
+            const d = { ...(p.dependencies || {}), ...(p.devDependencies || {}) };
+            d['@nestjs/core'] ? 'nestjs' : d['react'] ? 'react' : 'node'
+          ")
+          NAME=$(node -p "require('./package.json').name || 'projet'")
+          echo "type=$TYPE" >> "$GITHUB_OUTPUT"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "Projet détecté : $NAME (type $TYPE)"
+
+  # ---------------------------------------------------------------------------
+  # Job 2 : tests unitaires + rapport JUnit publié dans GitHub
+  # ---------------------------------------------------------------------------
+  test:
+    name: Tests (${{ needs.detect.outputs.type }})
+    needs: detect
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write # nécessaire pour publier le rapport de tests
+    env:
+      PROJECT_TYPE: ${{ needs.detect.outputs.type }}
+      PROJECT_NAME: ${{ needs.detect.outputs.name }}
+    steps:
+      - name: Récupération du code
+        uses: actions/checkout@v4
+
+      - name: Installation de Node.js ${{ env.NODE_VERSION }} avec cache npm
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Installation des dépendances
+        run: npm ci
+
+      # Étapes propres à chaque type de projet
+      - name: Configuration spécifique NestJS
+        if: env.PROJECT_TYPE == 'nestjs'
+        run: |
+          echo "NODE_ENV=test" >> "$GITHUB_ENV"
+          echo "MONGO_URI=mongodb://localhost:27017/workshopsdb-test" >> "$GITHUB_ENV"
+
+      - name: Configuration spécifique React
+        if: env.PROJECT_TYPE == 'react'
+        run: echo "NODE_ENV=test" >> "$GITHUB_ENV"
+
+      - name: Exécution des tests
+        run: ./run-tests.sh
+
+      # Les deux étapes suivantes tournent même si les tests ont échoué
+      - name: Publication du rapport de tests
+        if: ${{ !cancelled() }}
+        uses: dorny/test-reporter@v2
+        with:
+          name: Rapport de tests ${{ env.PROJECT_NAME }}
+          path: test-results/junit.xml
+          reporter: jest-junit
+          fail-on-error: false
+
+      - name: Archivage du rapport JUnit
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-${{ env.PROJECT_TYPE }}
+          path: test-results/
+          retention-days: 14
