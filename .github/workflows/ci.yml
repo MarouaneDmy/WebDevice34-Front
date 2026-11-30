@@ -9,9 +9,10 @@ on:
   workflow_dispatch:
 
 # Si on pousse deux fois de suite sur la même branche, on annule le run précédent
+# Sur main on n'annule jamais un run en cours, pour ne pas couper une release
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 # Droits minimum par défaut, chaque job ajoute seulement ce dont il a besoin
 permissions:
@@ -220,4 +221,80 @@ jobs:
             echo '```'
             echo "${{ steps.meta.outputs.tags }}"
             echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # Job 4 : version sémantique, changelog, release GitHub et tag de l'image
+  # Se lance sur main uniquement, après un merge ou manuellement (Run workflow)
+  # ---------------------------------------------------------------------------
+  release:
+    name: Release
+    needs: [detect, build]
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # créer le tag, la release et le commit de version
+      issues: write # commenter les issues liées à la release
+      pull-requests: write # commenter les PR incluses dans la release
+      packages: write # ajouter le tag de version à l'image sur ghcr.io
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Récupération du code avec tout l'historique
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # semantic-release a besoin de tous les commits et tags
+
+      - name: Installation de Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Installation des dépendances
+        run: npm ci
+
+      - name: Lancement de semantic-release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npx semantic-release
+
+      # Si une version a été publiée, le commit de release porte un tag vX.Y.Z
+      - name: Récupération de la version publiée
+        id: version
+        run: |
+          TAG=$(git tag --points-at HEAD | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)
+          if [ -n "$TAG" ]; then
+            echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+            echo "Nouvelle version : ${TAG#v}"
+          else
+            echo "Aucun commit feat ou fix depuis la dernière version, pas de release."
+          fi
+
+      - name: Connexion au GitHub Container Registry
+        if: steps.version.outputs.version != ''
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # On ne reconstruit pas l'image : on ajoute le tag de version
+      # à l'image main-<sha> déjà testée et poussée par le job build
+      - name: Tag de l'image avec la version sémantique
+        if: steps.version.outputs.version != ''
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          IMAGE_NAME="${REGISTRY}/${GITHUB_REPOSITORY,,}"
+          SOURCE_TAG="main-${GITHUB_SHA::7}"
+          docker buildx imagetools create \
+            --tag "${IMAGE_NAME}:${VERSION}" \
+            "${IMAGE_NAME}:${SOURCE_TAG}"
+          {
+            echo "### Release ${VERSION}"
+            echo
+            echo "Image : \`${IMAGE_NAME}:${VERSION}\` (depuis \`${SOURCE_TAG}\`)"
           } >> "$GITHUB_STEP_SUMMARY"
